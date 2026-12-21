@@ -1222,18 +1222,24 @@ class WebTests(unittest.TestCase):
                 connection.close()
 
         ports = (self.server.server_port, second.server_port)
-        with patch("parlor_room.server.PER_CLIENT_CONNECTIONS", 2):
-            idle = [self.connect() for _ in range(2)]
-            deadline = time.monotonic() + 2
-            while self.server.client_slots.counts.get("127.0.0.1") != 2 and time.monotonic() < deadline:
-                time.sleep(0.01)
+        cookie = self.check(200, "POST", "/api/enroll", data={"key": self.access.rotate()}).split(";", 1)[0]
+        self.wait_for_free_slots()
+        with (patch("parlor_room.server.PER_CLIENT_CONNECTIONS", 2),
+              patch("parlor_room.server.STREAM_POLL_SECONDS", 0.05)):
+            # Two open streams hold the slots. Connections that sent nothing would not: the room closes the
+            # oldest of those for a new connection (tests/test_idle_connections.py).
+            streams = [self.request("GET", "/api/events?session=demo", cookie=cookie) for _ in range(2)]
+            for connection, response in streams:
+                self.addCleanup(connection.close)
+                self.assertEqual(response.status, 200)
+            self.assertEqual(self.server.client_slots.counts, {"127.0.0.1": 2})
             for port in ports:
                 with self.subTest(listener=ports.index(port)):
                     with self.assertRaises(ConnectionError):
                         status(port, "127.0.0.1")
                     self.assertEqual(status(port, "127.0.0.2"), 200)
-            for client in idle:
-                client.close()
+            for connection, _ in streams:
+                connection.close()
             self.wait_for_free_slots()
             self.assertEqual(status(ports[0], "127.0.0.1"), 200)
 

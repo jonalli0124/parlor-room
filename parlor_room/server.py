@@ -53,22 +53,57 @@ def close_quietly(request):
 
 
 class ClientSlots:
-    """Count the open connections of each client address."""
+    """Count the open connections of each client address, and know which of them have not sent a whole request."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.counts = {}
+        # For each address, oldest first: the accepted socket of an unread connection, and the socket that closes it.
+        self.unread = {}
 
-    def acquire(self, client):
+    def acquire(self, client, request):
+        """Take a slot for a new connection. At the limit, the oldest unread connection of the address is closed
+        for it; without one, the new connection is refused."""
         with self.lock:
             count = self.counts.get(client, 0)
             if count >= PER_CLIENT_CONNECTIONS:
-                return False
+                waiting = self.unread.get(client)
+                if not waiting:
+                    return False
+                # Its worker gives the slot back, so the count is above the limit until that worker ends.
+                close_quietly(waiting.pop(next(iter(waiting))))
             self.counts[client] = count + 1
+            self.unread.setdefault(client, {})[request] = request
             return True
 
-    def release(self, client):
+    def wrapped(self, client, request, wrapped):
+        """Name the TLS socket that now closes an unread connection; False if it was closed for a newer one."""
         with self.lock:
+            waiting = self.unread.get(client, {})
+            if request not in waiting:
+                return False
+            waiting[request] = wrapped
+            return True
+
+    def read(self, client, request):
+        """The request has arrived whole, so the connection can no longer be closed for a newer one. False if it
+        already was."""
+        with self.lock:
+            waiting = self.unread.get(client, {})
+            if request not in waiting:
+                return False
+            del waiting[request]
+            if not waiting:
+                del self.unread[client]
+            return True
+
+    def release(self, client, request=None):
+        with self.lock:
+            waiting = self.unread.get(client)
+            if waiting is not None:
+                waiting.pop(request, None)
+                if not waiting:
+                    del self.unread[client]
             self.counts[client] -= 1
             if not self.counts[client]:
                 del self.counts[client]
@@ -123,7 +158,9 @@ class Server(ThreadingHTTPServer):
         return any(ipaddress.ip_address(address[0]) in network for network in self.settings.clients)
 
     def process_request(self, request, address):
-        if not self.client_slots.acquire(address[0]):
+        # At the limit this closes the oldest connection of the address that has sent no whole request, so idle
+        # connections cannot keep the page out. Streams and running handlers are never closed for a new connection.
+        if not self.client_slots.acquire(address[0], request):
             self.shutdown_request(request)
             return
         # Allow a short response to finish without raising the worker limit.
@@ -132,19 +169,26 @@ class Server(ThreadingHTTPServer):
                 super().process_request(request, address)
             except BaseException:
                 self.connections.release()
-                self.client_slots.release(address[0])
+                self.client_slots.release(address[0], request)
                 raise
         else:
-            self.client_slots.release(address[0])
+            self.client_slots.release(address[0], request)
             self.shutdown_request(request)
 
     def process_request_thread(self, request, address):
+        # The accepted socket names the connection in client_slots, also after TLS wraps it.
+        self.reading.unread = (address[0], request)
         try:
             if self.settings.certificate:
                 try:
                     # Wrapping detaches the plain socket, so the deadline needs the wrapped one before the handshake.
+                    accepted = request
                     request = self.tls.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
                     self.start_deadline(request)
+                    if not self.client_slots.wrapped(address[0], accepted, request):
+                        # Closed for a newer connection, but that reached only the detached plain socket.
+                        self.close_request(request)
+                        return
                     request.do_handshake()
                 except OSError:
                     self.close_request(request)
@@ -164,10 +208,14 @@ class Server(ThreadingHTTPServer):
         self.reading.deadline = timer
 
     def cancel_deadline(self):
-        """Stop the read deadline of the connection this thread serves."""
+        """Stop the read deadline of the connection this thread serves: its request is read. False if the
+        connection was closed for a newer one first; then nothing may act on the request."""
         timer = getattr(self.reading, "deadline", None)
         if timer:
             timer.cancel()
+        unread = getattr(self.reading, "unread", None)
+        self.reading.unread = None
+        return not unread or self.client_slots.read(*unread)
 
     def handle_error(self, request, address):
         # An exception message or traceback can contain a request or private path.
@@ -232,8 +280,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         # A GET has no body: the request is read, and a stream may outlast the deadline.
-        self.server.cancel_deadline()
-        if not self.valid_request():
+        if not self.server.cancel_deadline() or not self.valid_request():
             return
         url = urlsplit(self.path)
         route = self.server.routes.get(("GET", url.path))
@@ -300,9 +347,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json" or not 0 < length <= MAX_JSON:
             raise ValueError("A bounded JSON request is required")
         raw = self.rfile.read(length)
-        self.server.cancel_deadline()
-        if len(raw) != length:
-            # The deadline or the client cut the body; never act on the part that arrived.
+        if not self.server.cancel_deadline() or len(raw) != length:
+            # The deadline, a newer connection or the client cut the request; never act on the part that arrived.
             raise ValueError("The request body is incomplete")
         body = json.loads(raw)
         if not isinstance(body, dict):
